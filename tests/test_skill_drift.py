@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -217,6 +218,7 @@ class MergeTests(unittest.TestCase):
             archive_count = len(list((dest).rglob(".skill-drift-archive/**/*")))
             again = plan_merge(roots, "status-line", "claude", apply=True)
             self.assertTrue(all(item["op"] in {"keep", "skip"} for item in again["actions"]))
+            self.assertTrue(all("abs_path" not in item for item in again["actions"]))
             self.assertEqual(archive_count, len(list(dest.rglob(".skill-drift-archive/**/*"))))
 
     def test_merge_leaves_directories_without_a_copy_alone(self):
@@ -249,6 +251,186 @@ class MergeTests(unittest.TestCase):
             report = build_report(scan_all(roots))
             aligned = _by(report, "aligned", "empty-shell")
             self.assertEqual(aligned["suggested_source"], "cursor")
+
+    def test_refuses_archiving_resolved_source(self):
+        for source, target in (("claude", "cursor"), ("cursor", "claude"), ("claude", "agents")):
+            with self.subTest(source=source, target=target), tempfile.TemporaryDirectory() as raw:
+                base = Path(raw)
+                roots = _roots(base)
+                paths = {
+                    "claude": roots["claude"] / "foo" / "SKILL.md",
+                    "cursor": roots["cursor"] / "foo.mdc",
+                    "agents": roots["agents"] / "foo" / "SKILL.md",
+                }
+                for path in paths.values():
+                    path.parent.mkdir(parents=True)
+                paths[target].write_text("original")
+                paths[source].symlink_to(os.path.relpath(paths[target], paths[source].parent))
+                if target == "agents":
+                    # An earlier archive in the plan must also remain untouched.
+                    paths["cursor"].write_text("other")
+                before = _frozen(base)
+                for apply in (False, True):
+                    with self.assertRaisesRegex(MergeError, f"--source {source} resolves into"):
+                        plan_merge(roots, "foo", source, apply=apply)
+                    self.assertEqual(_frozen(base), before)
+                    self.assertEqual(paths[source].read_text(), "original")
+
+    def _assert_merge_refused(self, base, source, message):
+        roots = {key: root for key, root in _roots(base).items() if root.exists()}
+        before = _frozen(base)
+        for apply in (False, True):
+            with self.assertRaisesRegex(MergeError, message):
+                plan_merge(roots, "foo", source, apply=apply)
+            self.assertEqual(_frozen(base), before)
+
+    def test_refuses_archiving_intermediate_source_link(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            (base / "claude/foo").mkdir(parents=True)
+            (base / "agents/foo").mkdir(parents=True)
+            (base / "claude/original.md").write_text("source")
+            (base / "agents/foo/SKILL.md").symlink_to("../../claude/original.md")
+            (base / "claude/foo/SKILL.md").symlink_to("../../agents/foo/SKILL.md")
+            self._assert_merge_refused(base, "claude", "--source claude resolves into")
+
+    def test_refuses_overlapping_roots(self):
+        for target in ("claude", "claude/nested"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as raw:
+                base = Path(raw)
+                (base / target).mkdir(parents=True)
+                (base / "agents").symlink_to(target)
+                (base / "claude/foo").mkdir()
+                (base / "claude/foo/SKILL.md").write_text("source")
+                self._assert_merge_refused(base, "claude", "--claude and --agents.*overlapping")
+
+    def test_refuses_archiving_directory_link_used_by_cursor_source(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            original = base / "claude/.original"
+            original.mkdir(parents=True)
+            (original / "SKILL.md").write_text("old")
+            (original / "payload.md").write_text("source")
+            (base / "claude/foo").symlink_to(".original")
+            (base / "cursor").mkdir()
+            (base / "cursor/foo.mdc").symlink_to("../claude/foo/payload.md")
+            self._assert_merge_refused(base, "cursor", "--source cursor resolves into")
+
+    def test_refuses_archiving_intermediate_link_of_skipped_rule(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            (base / "claude/foo").mkdir(parents=True)
+            (base / "claude/foo/SKILL.md").write_text("source")
+            (base / "agents/foo").mkdir(parents=True)
+            (base / "agents/foo/alias.md").symlink_to("../../claude/foo/SKILL.md")
+            (base / "agents/foo/SKILL.md").write_text("old")
+            (base / "cursor").mkdir()
+            (base / "cursor/foo.mdc").symlink_to("../agents/foo/alias.md")
+            self._assert_merge_refused(base, "claude", "already linked")
+
+    def test_rule_follows_retargeted_canonical_symlink(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            source = base / "claude/foo/SKILL.md"
+            source.parent.mkdir(parents=True)
+            (base / "claude/v1.md").write_text("first")
+            (base / "claude/v2.md").write_text("second")
+            source.symlink_to("../v1.md")
+            (base / "agents").mkdir()
+            (base / "cursor").mkdir()
+            rule = base / "cursor/foo.mdc"
+            rule.write_text("old")
+            plan_merge(_roots(base), "foo", "claude", apply=True)
+            self.assertEqual(os.readlink(rule), "../claude/foo/SKILL.md")
+            source.unlink()
+            source.symlink_to("../v2.md")
+            self.assertEqual(rule.read_text(), "second")
+
+    def test_cursor_replaces_skill_directory_without_following_old_link(self):
+        for kind in ("agents", "local", "linked_file", "file"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as raw:
+                base = Path(raw)
+                roots = _roots(base)
+                for root in roots.values():
+                    root.mkdir()
+                rule = roots["cursor"] / "foo.mdc"
+                rule.write_text("source")
+                dest = roots["claude"] / "foo"
+                if kind in ("agents", "local"):
+                    old = roots["agents"] / "foo" if kind == "agents" else roots["claude"] / "nested" / "bar"
+                    old.mkdir(parents=True)
+                    (old / "SKILL.md").write_text("old")
+                    dest.symlink_to(os.path.relpath(old, dest.parent))
+                elif kind == "linked_file":
+                    (base / "file").write_text("old")
+                    dest.symlink_to("../file")
+                else:
+                    dest.write_text("old")
+
+                before = _frozen(base)
+                dry = plan_merge(roots, "foo", "cursor", apply=False, stamp="test", add_missing=True)
+                self.assertEqual(_frozen(base), before)
+                ops = [a["op"] for a in dry["actions"] if a["root"] == "claude"]
+                self.assertEqual(ops, ["archive", "mkdir", "symlink"])
+                result = plan_merge(roots, "foo", "cursor", apply=True, stamp="test", add_missing=True)
+                self.assertEqual(result["actions"], dry["actions"])
+                self.assertFalse(dest.is_symlink())
+                link = dest / "SKILL.md"
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(link.resolve(), rule.resolve())
+                archived = roots["claude"] / ".skill-drift-archive" / "test" / "foo"
+                if kind == "file":
+                    self.assertEqual(archived.read_text(), "old")
+                else:
+                    self.assertTrue(archived.is_symlink())
+                if kind == "local":
+                    self.assertEqual((old / "SKILL.md").read_text(), "old")
+                if kind == "linked_file":
+                    self.assertEqual((base / "file").read_text(), "old")
+
+    def test_relative_links_with_symlinked_roots(self):
+        for linked in ("cursor", "claude"):
+            with self.subTest(linked=linked), tempfile.TemporaryDirectory() as raw:
+                base = Path(raw)
+                roots = _roots(base)
+                real = base / "dotfiles" / "nested" / linked
+                real.mkdir(parents=True)
+                roots[linked].symlink_to(real)
+                for root in roots.values():
+                    root.mkdir(exist_ok=True)
+                source = roots["claude"] / "foo" / "SKILL.md"
+                source.parent.mkdir()
+                source.write_text("source")
+                rule = roots["cursor"] / "foo.mdc"
+                rule.write_text("old")
+
+                before = _frozen(base)
+                dry = plan_merge(roots, "foo", "claude", apply=False, stamp="test")
+                self.assertEqual(_frozen(base), before)
+                expected = os.path.relpath(source.resolve(), rule.parent.resolve())
+                links = [a["target"] for a in dry["actions"] if a["op"] == "symlink"]
+                self.assertEqual(links, [expected])
+                result = plan_merge(roots, "foo", "claude", apply=True, stamp="test")
+                self.assertEqual(result["actions"], dry["actions"])
+                self.assertEqual(os.readlink(rule), expected)
+                self.assertEqual(rule.resolve(), source.resolve())
+                archived = roots["cursor"] / ".skill-drift-archive" / "test" / rule.name
+                self.assertEqual(archived.read_text(), "old")
+
+    def test_failed_verification_removes_new_link(self):
+        with tempfile.TemporaryDirectory() as raw:
+            roots = _roots(Path(raw))
+            for root in roots.values():
+                root.mkdir()
+            (roots["cursor"] / "foo.mdc").write_text("source")
+            dest = roots["claude"] / "foo"
+            dest.mkdir()
+            (dest / "wrong").write_text("other")
+            for target in ("wrong", "missing", "SKILL.md"):
+                with self.subTest(target=target), patch("skill_drift.merge._rel_target", return_value=target):
+                    with self.assertRaisesRegex(MergeError, "symlink does not resolve"):
+                        plan_merge(roots, "foo", "cursor", apply=True, add_missing=True)
+                    self.assertFalse((dest / "SKILL.md").is_symlink())
 
 
 class CliTests(unittest.TestCase):

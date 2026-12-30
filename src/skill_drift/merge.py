@@ -7,6 +7,7 @@ import re
 import shutil
 from collections.abc import Callable
 from datetime import datetime, timezone
+from itertools import combinations
 from pathlib import Path
 
 from skill_drift.compare import build_report
@@ -108,8 +109,15 @@ def _already_linked(path: Path, expected: Path) -> bool:
         return False
 
 
-def _rel_target(link_path: Path, target: Path) -> str:
-    return Path(os.path.relpath(target.absolute(), start=link_path.parent.absolute())).as_posix()
+def _rel_target(link_path: Path, target: Path, *, replacing_parent: bool = False) -> str:
+    parent = link_path.parent
+    if replacing_parent:
+        # The new directory will occupy the old link's location.
+        start = parent.parent.resolve() / parent.name
+    else:
+        start = _resolve_existing_ancestors(parent)
+    located = target.parent.resolve() / target.name
+    return Path(os.path.relpath(located, start=start)).as_posix()
 
 
 def _archive_dest(root: Path, path: Path, stamp: str) -> Path:
@@ -140,13 +148,16 @@ def _archive_action(root: Path, root_name: str, path: Path, stamp: str, display:
     }
 
 
-def _symlink_action(root: Path, root_name: str, link_path: Path, target: Path, display: Display | None) -> dict:
-    _guard(root, link_path, root_name)
+def _symlink_action(
+    root: Path, root_name: str, link_path: Path, target: Path, display: Display | None,
+    *, replacing_parent: bool = False,
+) -> dict:
+    _guard(root, link_path.parent if replacing_parent else link_path, root_name)
     return {
         "op": "symlink",
         "root": root_name,
         "path": _show(display, link_path),
-        "target": _rel_target(link_path, target),
+        "target": _rel_target(link_path, target, replacing_parent=replacing_parent),
         "abs_path": link_path,
         "abs_target": target,
         "abs_root": root,
@@ -172,6 +183,16 @@ def _named(locations: list[Location], name: str, root_name: str) -> list[Locatio
     ]
 
 
+def _linked_skip(root_name: str, path: Path, display: Display | None) -> dict:
+    return {
+        "op": "skip",
+        "root": root_name,
+        "path": _show(display, path),
+        "abs_path": path,
+        "reason": "already linked to source",
+    }
+
+
 def _plan_rule(
     root: Path,
     root_name: str,
@@ -185,7 +206,7 @@ def _plan_rule(
         raise MergeError(f"{root_name} has {len(existing)} copies of {name}; keep one before merge")
     dest = existing[0].path if existing else root / f"{name}.mdc"
     if _already_linked(dest, canonical_file):
-        return [{"op": "skip", "root": root_name, "path": _show(display, dest), "reason": "already linked to source"}]
+        return [_linked_skip(root_name, dest, display)]
     actions = []
     if dest.exists() or dest.is_symlink():
         actions.append(_archive_action(root, root_name, dest, stamp, display))
@@ -217,35 +238,25 @@ def _plan_skill(
     if canonical.kind == "skill":
         expected_dir = canonical_file.parent
         if _already_linked(dest_dir, expected_dir):
-            return [{
-                "op": "skip",
-                "root": root_name,
-                "path": _show(display, dest_dir),
-                "reason": "already linked to source",
-            }]
+            return [_linked_skip(root_name, dest_dir, display)]
         actions = []
         if dest_dir.exists() or dest_dir.is_symlink():
             actions.append(_archive_action(root, root_name, dest_dir, stamp, display))
         actions.append(_symlink_action(root, root_name, dest_dir, expected_dir, display))
         return actions
 
-    if dest_dir.is_symlink():
-        actions = [
-            _archive_action(root, root_name, dest_dir, stamp, display),
-            _mkdir_action(root, root_name, dest_dir, display),
-        ]
-    elif not dest_dir.exists():
-        actions = [_mkdir_action(root, root_name, dest_dir, display)]
-    elif not dest_dir.is_dir():
-        actions = [
-            _archive_action(root, root_name, dest_dir, stamp, display),
-            _mkdir_action(root, root_name, dest_dir, display),
-        ]
-    else:
-        actions = []
     link_path = dest_dir / "SKILL.md"
+    if dest_dir.is_symlink() or (dest_dir.exists() and not dest_dir.is_dir()):
+        return [
+            _archive_action(root, root_name, dest_dir, stamp, display),
+            _mkdir_action(root, root_name, dest_dir, display),
+            _symlink_action(root, root_name, link_path, canonical_file, display, replacing_parent=True),
+        ]
+    actions = []
+    if not dest_dir.exists():
+        actions.append(_mkdir_action(root, root_name, dest_dir, display))
     if _already_linked(link_path, canonical_file):
-        return [{"op": "skip", "root": root_name, "path": _show(display, link_path), "reason": "already linked to source"}]
+        return [_linked_skip(root_name, link_path, display)]
     if link_path.exists() or link_path.is_symlink():
         actions.append(_archive_action(root, root_name, link_path, stamp, display))
     actions.append(_symlink_action(root, root_name, link_path, canonical_file, display))
@@ -258,6 +269,60 @@ def _public(action: dict) -> dict:
         if key in action:
             shown[key] = action[key]
     return shown
+
+
+def _resolution_chain(path: Path) -> set[Path]:
+    """Keep every entry traversed, including links and directories left via .."""
+    path = path.absolute()
+    current = Path(path.anchor)
+    pending = list(reversed(path.parts[1:]))
+    chain = {current}
+    hops = 0
+    while pending:
+        part = pending.pop()
+        if part == "..":
+            current = current.parent
+            continue
+        entry = current / part
+        chain.add(entry)
+        if entry.is_symlink():
+            hops += 1
+            if hops > 64:
+                raise MergeError(f"too many symlinks resolving {path}")
+            # Expand in place so relative links start at their physical parent.
+            pending.extend(reversed(entry.readlink().parts))
+        else:
+            current = entry
+    return chain
+
+
+def _guard_archives(actions: list[dict], canonical: Location) -> None:
+    source_paths = _resolution_chain(canonical.path)
+    if canonical.kind == "skill":
+        source_paths.update(_resolution_chain(canonical.path.parent))
+    skipped = [
+        (action["path"], _resolution_chain(action["abs_path"]))
+        for action in actions
+        if action["op"] == "skip" and action["reason"] == "already linked to source"
+    ]
+    for action in actions:
+        if action["op"] != "archive":
+            continue
+        path = action["abs_path"]
+        archived = {path.parent.resolve() / path.name}
+        if not path.is_symlink():
+            archived.add(path.resolve())
+        if any(p.is_relative_to(a) for a in archived for p in source_paths):
+            raise MergeError(
+                f"--source {canonical.root_name} resolves into {action['path']}. Archiving it would break "
+                "the source or create a symlink loop. Replace the source symlink with "
+                "a real copy first or choose the real copy's root as --source if supported."
+            )
+        for link, chain in skipped:
+            if any(p.is_relative_to(a) for a in archived for p in chain):
+                raise MergeError(
+                    f"archiving {action['path']} would break {link}, already linked to source"
+                )
 
 
 def plan_merge(
@@ -274,6 +339,12 @@ def plan_merge(
     if source not in roots:
         raise MergeError(f"--source {source} needs --{source} DIR")
     skill_name = safe_name(name)
+    resolved = {key: root.resolve() for key, root in roots.items()}
+    for (first, left), (second, right) in combinations(resolved.items(), 2):
+        if left.is_relative_to(right) or right.is_relative_to(left):
+            raise MergeError(
+                f"--{first} and --{second} resolve to overlapping directories; pass separate roots"
+            )
     locations = scan_all(roots)
     readable = [
         item
@@ -307,6 +378,7 @@ def plan_merge(
             actions.extend(_plan_rule(root, root_name, skill_name, existing, canonical.path, stamp, display))
         else:
             actions.extend(_plan_skill(root, root_name, skill_name, existing, canonical, stamp, display))
+    _guard_archives(actions, canonical)
     if apply:
         _execute(actions)
     return {
@@ -339,7 +411,12 @@ def _execute(actions: list[dict]) -> None:
             if path.exists() or path.is_symlink():
                 raise MergeError(f"refusing to overwrite {path}")
             path.symlink_to(action["target"])
-            if path.resolve() != action["abs_target"].resolve():
+            try:
+                verified = path.resolve(strict=True) == action["abs_target"].resolve(strict=True)
+            except (OSError, RuntimeError):
+                verified = False
+            if not verified:
+                path.unlink()
                 raise MergeError("symlink does not resolve to the source")
         else:
             raise MergeError(f"unknown action {op}")
